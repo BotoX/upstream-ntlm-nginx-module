@@ -15,7 +15,7 @@ This module pins an upstream TCP connection to the client's TCP connection when 
 - **HTTP/2 → HTTP/1.1 downgrade**: Non-NTLM and initial unauthenticated HTTP/2 requests pass through normally (so the backend can reply with `401 WWW-Authenticate: NTLM`). Once the client sends `Authorization: NTLM ` or `Negotiate ` over HTTP/2, the module sends `GOAWAY` + `RST_STREAM` with `HTTP_1_1_REQUIRED` (`0xd`) and cleanly closes the stream so the client retries over HTTP/1.1.
 - **OpenResty / Lua compatible**: Inspects `Authorization` headers in both `PREACCESS` (client headers) and `PRECONTENT` (headers injected via Lua).
 - **Nginx 1.11.5 – 1.31.x compatible**: Works with modern Nginx upstreams including default `keepalive`, `least_conn`, `least_time`, `sticky`, and TLS upstreams.
-- **`$ntlm_pinned` variable**: Exposes pin age in milliseconds for logging and upstream headers.
+- **`$ntlm_pinned` / `$ntlm_key` variables**: Expose pin age in milliseconds and optionally bind pinned upstream sockets to an application-level identity (such as a Kerberos UPN or session key) so account switches on reused HTTP/1.1 keep-alive connections transparently tear down and re-authenticate the upstream socket.
 
 ---
 
@@ -213,19 +213,25 @@ http {
 | :--- | :--- | :--- | :--- |
 | `ntlm` | `upstream {}` | none | Enables NTLM / Negotiate connection pinning on this upstream group. Must only be specified once per `upstream {}` block. |
 
-### Variables: `$ntlm_pinned` and `$ntlm_pinned_<upstream_name>`
+### Variables: `$ntlm_pinned`, `$ntlm_pinned_<upstream_name>`, and `$ntlm_key`
 
-| Variable | Value when pinned | Value when not pinned |
+| Variable | Read / Write | Description |
 | :--- | :--- | :--- |
-| `$ntlm_pinned` | Elapsed milliseconds since the upstream pin was established (e.g. `"4231"`) for the current request's upstream (or any pinned upstream on the client connection if evaluated before `proxy_pass`, e.g., in `access_by_lua_*`) | `""` (empty string) |
-| `$ntlm_pinned_<upstream_name>` | Elapsed milliseconds since the named `upstream {}` block was pinned on this client connection (case-insensitive) | `""` (empty string) |
+| `$ntlm_pinned` | Read-only | Elapsed milliseconds since the upstream pin was established (e.g. `"4231"`) for the current request's upstream (or any matching pinned upstream on the client connection if evaluated before `proxy_pass`, e.g., in `access_by_lua_*`), or `""` when not pinned (or when pinned to a different `$ntlm_key`). |
+| `$ntlm_pinned_<upstream_name>` | Read-only | Elapsed milliseconds since the named `upstream {}` block was pinned on this client connection (case-insensitive) for the current `$ntlm_key`, or `""` when unpinned or key-mismatched. |
+| `$ntlm_key` | Read / Write | Optional per-request identity key (up to 256 bytes, e.g., Kerberos UPN or credential hash) bound to the pinned upstream socket. When set, `$ntlm_pinned*` only reports pinned if the pinned socket's key matches `$ntlm_key`; a mismatch automatically detaches and closes the old upstream socket in-place so a new user on the same client keep-alive connection cannot inherit the previous user's backend session. Setting `$ntlm_key` to `""` (e.g., on a logout route) immediately detaches any keyed pins on the client connection. Keys longer than 256 bytes fail closed (`500`). |
 
-Both variables work in `log_format`, `proxy_set_header`, `map`, `if`, and OpenResty/Lua (`ngx.var.ntlm_pinned`, `ngx.var.ntlm_pinned_my_upstream`).
+All variables work in `log_format`, `proxy_set_header`, `map`, `if`, `set`, and OpenResty/Lua (`ngx.var.ntlm_key`, `ngx.var.ntlm_pinned`, `ngx.var.ntlm_pinned_my_upstream`).
 
 > [!TIP]
-> **Multi-upstream setups (e.g., OpenResty `access_by_lua_*`):** When a single `server {}` block routes to multiple `ntlm` upstreams (such as `owa_upstream` and `exchange_upstream`), prefer `$ntlm_pinned_<upstream_name>` in access-phase Lua handlers so a pin on one upstream is never mistaken for a pin on another:
+> **Multi-upstream & OIDC/impersonation setups (e.g., OpenResty `access_by_lua_*`):** Always set `ngx.var.ntlm_key` to the authenticated user identity (e.g., UPN) **before** checking `$ntlm_pinned_<upstream_name>`, so logout + re-login as a different user over a reused browser keep-alive socket transparently tears down the old upstream socket and re-impersonates the new user:
 > ```lua
-> local is_pinned = ((ngx.var.ntlm_pinned_exchange_upstream or "") ~= "")
+> ngx.var.ntlm_key = upn
+> if (ngx.var.ntlm_pinned_owa_upstream or "") ~= "" then
+>     ngx.req.set_header("Authorization", "")
+> else
+>     s4u2api.impersonate(upn, res.access_token)
+> end
 > ```
 
 ---

@@ -31,6 +31,8 @@ typedef struct {
     unsigned enabled:1;
 } ngx_http_upstream_ntlm_srv_conf_t;
 
+#define NGX_HTTP_UPSTREAM_NTLM_KEY_MAX_LEN 256
+
 /* Context representing the pinned state between a client and an upstream */
 typedef struct {
     ngx_http_upstream_srv_conf_t *upstream_srv_conf;
@@ -39,6 +41,8 @@ typedef struct {
     socklen_t upstream_socklen;
     u_char upstream_name_buf[256];
     ngx_str_t upstream_name;
+    u_char key_buf[NGX_HTTP_UPSTREAM_NTLM_KEY_MAX_LEN];
+    ngx_str_t key;
     ngx_msec_t pinned_time;
     ngx_http_upstream_ntlm_scheme_t scheme;
     unsigned pinned:1;
@@ -47,6 +51,9 @@ typedef struct {
 
 typedef struct {
     ngx_http_upstream_srv_conf_t *us;
+    ngx_str_t key;
+    unsigned has_key:1;
+    unsigned key_invalid:1;
 } ngx_http_upstream_ntlm_req_ctx_t;
 
 typedef struct {
@@ -62,6 +69,7 @@ typedef struct {
 #endif
     ngx_event_notify_peer_pt original_notify;
     ngx_str_t peer_name;
+    ngx_str_t key;
     ngx_http_upstream_ntlm_scheme_t scheme;
     ngx_http_upstream_ntlm_token_t token;
     unsigned has_ntlm:1;
@@ -100,9 +108,15 @@ static ngx_http_upstream_ntlm_ctx_t *ngx_http_upstream_ntlm_client_get_ctx(ngx_c
 static ngx_http_upstream_ntlm_ctx_t *ngx_http_upstream_ntlm_client_get_ctx_by_name(ngx_connection_t *c, ngx_str_t *name);
 static ngx_pool_cleanup_t *ngx_http_upstream_ntlm_get_upstream_cleanup(ngx_connection_t *c, ngx_flag_t create);
 
+static ngx_http_upstream_ntlm_req_ctx_t *ngx_http_upstream_ntlm_get_req_ctx(ngx_http_request_t *r, ngx_flag_t create);
+static ngx_flag_t ngx_http_upstream_ntlm_key_matches(ngx_http_upstream_ntlm_ctx_t *ctx, ngx_str_t *key);
+static ngx_flag_t ngx_http_upstream_ntlm_req_key_matches(ngx_http_request_t *r, ngx_http_upstream_ntlm_ctx_t *ctx);
+
 static ngx_int_t ngx_http_upstream_ntlm_add_variables(ngx_conf_t *cf);
 static ngx_int_t ngx_http_upstream_ntlm_pinned_var(ngx_http_request_t *r, ngx_http_variable_value_t *v, uintptr_t data);
 static ngx_int_t ngx_http_upstream_ntlm_pinned_prefix_var(ngx_http_request_t *r, ngx_http_variable_value_t *v, uintptr_t data);
+static void ngx_http_upstream_ntlm_set_key_var(ngx_http_request_t *r, ngx_http_variable_value_t *v, uintptr_t data);
+static ngx_int_t ngx_http_upstream_ntlm_get_key_var(ngx_http_request_t *r, ngx_http_variable_value_t *v, uintptr_t data);
 
 static ngx_int_t ngx_http_upstream_ntlm_postconfiguration(ngx_conf_t *cf);
 #if (NGX_HTTP_V2)
@@ -119,6 +133,10 @@ static ngx_http_variable_t ngx_http_upstream_ntlm_vars[] = {
     { ngx_string("ntlm_pinned_"), NULL,
       ngx_http_upstream_ntlm_pinned_prefix_var, 0,
       NGX_HTTP_VAR_NOCACHEABLE | NGX_HTTP_VAR_PREFIX, 0 },
+    { ngx_string("ntlm_key"),
+      ngx_http_upstream_ntlm_set_key_var,
+      ngx_http_upstream_ntlm_get_key_var, 0,
+      NGX_HTTP_VAR_CHANGEABLE | NGX_HTTP_VAR_NOCACHEABLE, 0 },
     ngx_http_null_variable
 };
 
@@ -541,6 +559,9 @@ ngx_http_upstream_ntlm_reset_ctx(ngx_http_upstream_ntlm_ctx_t *ctx)
     ctx->upstream_socklen = 0;
     ctx->upstream_name.len = 0;
     ctx->upstream_name.data = NULL;
+    ctx->key.len = 0;
+    ctx->key.data = NULL;
+    ngx_memzero(ctx->key_buf, sizeof(ctx->key_buf));
 }
 
 static void
@@ -561,7 +582,56 @@ ngx_http_upstream_ntlm_detach_pinned(ngx_http_upstream_ntlm_ctx_t *ctx)
     }
 }
 
-/* --- Variables $ntlm_pinned and $ntlm_pinned_<upstream_name> --- */
+static ngx_http_upstream_ntlm_req_ctx_t *
+ngx_http_upstream_ntlm_get_req_ctx(ngx_http_request_t *r, ngx_flag_t create)
+{
+    ngx_http_upstream_ntlm_req_ctx_t *rctx;
+
+    rctx = ngx_http_get_module_ctx(r, ngx_http_upstream_ntlm_module);
+    if (rctx != NULL || !create) {
+        return rctx;
+    }
+
+    rctx = ngx_pcalloc(r->pool, sizeof(ngx_http_upstream_ntlm_req_ctx_t));
+    if (rctx == NULL) {
+        return NULL;
+    }
+
+    ngx_http_set_ctx(r, rctx, ngx_http_upstream_ntlm_module);
+    return rctx;
+}
+
+static ngx_flag_t
+ngx_http_upstream_ntlm_key_matches(ngx_http_upstream_ntlm_ctx_t *ctx, ngx_str_t *key)
+{
+    size_t len = (key != NULL) ? key->len : 0;
+
+    if (ctx->key.len != len) {
+        return 0;
+    }
+
+    if (len == 0) {
+        return 1;
+    }
+
+    return (ngx_memcmp(ctx->key.data, key->data, len) == 0);
+}
+
+static ngx_flag_t
+ngx_http_upstream_ntlm_req_key_matches(ngx_http_request_t *r,
+    ngx_http_upstream_ntlm_ctx_t *ctx)
+{
+    ngx_http_upstream_ntlm_req_ctx_t *rctx;
+
+    rctx = ngx_http_upstream_ntlm_get_req_ctx(r, 0);
+    if (rctx != NULL && rctx->key_invalid) {
+        return 0;
+    }
+
+    return ngx_http_upstream_ntlm_key_matches(ctx, rctx ? &rctx->key : NULL);
+}
+
+/* --- Variables $ntlm_pinned, $ntlm_pinned_<upstream_name>, and $ntlm_key --- */
 static ngx_connection_t *
 ngx_http_upstream_ntlm_get_client_conn(ngx_http_request_t *r)
 {
@@ -579,7 +649,7 @@ ngx_http_upstream_ntlm_format_pinned_var(ngx_http_request_t *r,
 {
     ngx_http_upstream_ntlm_check_idle_alive(ctx);
 
-    if (ctx != NULL && ctx->pinned) {
+    if (ctx != NULL && ctx->pinned && ngx_http_upstream_ntlm_req_key_matches(r, ctx)) {
         ngx_msec_t elapsed_ms = ngx_current_msec - ctx->pinned_time;
 
         v->data = ngx_pnalloc(r->pool, NGX_INT64_LEN);
@@ -602,7 +672,8 @@ ngx_http_upstream_ntlm_format_pinned_var(ngx_http_request_t *r,
 static ngx_int_t
 ngx_http_upstream_ntlm_pinned_var(ngx_http_request_t *r, ngx_http_variable_value_t *v, uintptr_t data) {
     ngx_connection_t *c;
-    ngx_http_upstream_ntlm_ctx_t *ctx;
+    ngx_pool_cleanup_t *cln;
+    ngx_http_upstream_ntlm_ctx_t *ctx = NULL;
     ngx_http_upstream_ntlm_req_ctx_t *rctx;
     ngx_http_upstream_srv_conf_t *us = NULL;
 
@@ -616,9 +687,9 @@ ngx_http_upstream_ntlm_pinned_var(ngx_http_request_t *r, ngx_http_variable_value
         return NGX_OK;
     }
 
-    /* Try the cached value first, works at log phase too */
-    rctx = ngx_http_get_module_ctx(r, ngx_http_upstream_ntlm_module);
-    if (rctx) {
+    /* Try the cached upstream first, works at log phase too */
+    rctx = ngx_http_upstream_ntlm_get_req_ctx(r, 0);
+    if (rctx != NULL && rctx->us != NULL) {
         us = rctx->us;
     } else if (r->upstream) {
         /* Fallback: variable evaluated before init_peer ran (e.g. proxy_set_header) */
@@ -631,10 +702,23 @@ ngx_http_upstream_ntlm_pinned_var(ngx_http_request_t *r, ngx_http_variable_value
 
     /*
      * Note: When evaluated in access_by_lua_* (NGX_HTTP_ACCESS_PHASE), r->upstream
-     * has not been created yet so us is NULL; fall back to matching any pinned ctx
-     * on the client connection so Lua auth handlers can check $ntlm_pinned.
+     * has not been created yet so us is NULL; fall back to matching any live pinned
+     * ctx on the client connection whose key matches the current request's $ntlm_key.
      */
-    ctx = ngx_http_upstream_ntlm_client_get_ctx(c, us, 0);
+    if (us != NULL) {
+        ctx = ngx_http_upstream_ntlm_client_get_ctx(c, us, 0);
+    } else {
+        for (cln = c->pool->cleanup; cln; cln = cln->next) {
+            if (cln->handler == ngx_http_upstream_ntlm_client_cleanup) {
+                ngx_http_upstream_ntlm_ctx_t *cand = cln->data;
+                ngx_http_upstream_ntlm_check_idle_alive(cand);
+                if (cand->pinned && ngx_http_upstream_ntlm_req_key_matches(r, cand)) {
+                    ctx = cand;
+                    break;
+                }
+            }
+        }
+    }
 
     return ngx_http_upstream_ntlm_format_pinned_var(r, v, ctx);
 }
@@ -669,6 +753,126 @@ ngx_http_upstream_ntlm_pinned_prefix_var(ngx_http_request_t *r, ngx_http_variabl
     return ngx_http_upstream_ntlm_format_pinned_var(r, v, ctx);
 }
 
+static void
+ngx_http_upstream_ntlm_set_key_var(ngx_http_request_t *r,
+    ngx_http_variable_value_t *v, uintptr_t data)
+{
+    ngx_connection_t *c;
+    ngx_pool_cleanup_t *cln;
+    ngx_http_upstream_ntlm_ctx_t *ctx;
+    ngx_http_upstream_ntlm_req_ctx_t *rctx;
+    u_char *copy;
+
+    rctx = ngx_http_upstream_ntlm_get_req_ctx(r, 1);
+    if (rctx == NULL) {
+        return;
+    }
+
+    rctx->has_key = 1;
+    rctx->key_invalid = 0;
+    rctx->key.len = 0;
+    rctx->key.data = NULL;
+
+    if (v == NULL || v->not_found || v->len == 0) {
+        /* Explicitly clearing $ntlm_key releases any keyed pins on this client connection */
+        c = ngx_http_upstream_ntlm_get_client_conn(r);
+        if (c != NULL && c->pool != NULL && !c->close) {
+            for (cln = c->pool->cleanup; cln; cln = cln->next) {
+                if (cln->handler == ngx_http_upstream_ntlm_client_cleanup) {
+                    ctx = cln->data;
+                    if (ctx != NULL && ctx->key.len > 0
+                        && (ctx->upstream_conn != NULL || ctx->pinned))
+                    {
+                        ngx_log_debug0(NGX_LOG_DEBUG_HTTP, r->connection->log, 0,
+                                       "ntlm: $ntlm_key cleared, releasing keyed pin");
+                        ngx_http_upstream_ntlm_detach_pinned(ctx);
+                    }
+                }
+            }
+        }
+        return;
+    }
+
+    if (v->len > NGX_HTTP_UPSTREAM_NTLM_KEY_MAX_LEN) {
+        ngx_log_error(NGX_LOG_ERR, r->connection->log, 0,
+                      "ntlm: $ntlm_key length %uz exceeds maximum %uz; failing closed",
+                      v->len, (size_t) NGX_HTTP_UPSTREAM_NTLM_KEY_MAX_LEN);
+        rctx->key_invalid = 1;
+        return;
+    }
+
+    copy = ngx_pnalloc(r->pool, v->len);
+    if (copy == NULL) {
+        rctx->key_invalid = 1;
+        return;
+    }
+
+    ngx_memcpy(copy, v->data, v->len);
+    rctx->key.data = copy;
+    rctx->key.len = v->len;
+}
+
+static ngx_int_t
+ngx_http_upstream_ntlm_get_key_var(ngx_http_request_t *r,
+    ngx_http_variable_value_t *v, uintptr_t data)
+{
+    ngx_connection_t *c;
+    ngx_http_upstream_ntlm_ctx_t *ctx;
+    ngx_http_upstream_ntlm_req_ctx_t *rctx;
+    ngx_http_upstream_srv_conf_t *us = NULL;
+
+    rctx = ngx_http_upstream_ntlm_get_req_ctx(r, 0);
+    if (rctx != NULL && rctx->has_key) {
+        if (rctx->key_invalid || rctx->key.len == 0) {
+            v->len = 0;
+            v->data = (u_char *) "";
+        } else {
+            v->len = rctx->key.len;
+            v->data = rctx->key.data;
+        }
+        v->valid = 1;
+        v->no_cacheable = 1;
+        v->not_found = 0;
+        return NGX_OK;
+    }
+
+    c = ngx_http_upstream_ntlm_get_client_conn(r);
+    if (c == NULL || c->pool == NULL || c->close) {
+        v->not_found = 1;
+        return NGX_OK;
+    }
+
+    if (rctx != NULL && rctx->us != NULL) {
+        us = rctx->us;
+    } else if (r->upstream) {
+        if (r->upstream->upstream) {
+            us = r->upstream->upstream;
+        } else if (r->upstream->conf) {
+            us = r->upstream->conf->upstream;
+        }
+    }
+
+    ctx = ngx_http_upstream_ntlm_client_get_ctx(c, us, 0);
+    ngx_http_upstream_ntlm_check_idle_alive(ctx);
+
+    if (ctx != NULL && ctx->pinned && ctx->key.len > 0) {
+        v->data = ngx_pnalloc(r->pool, ctx->key.len);
+        if (v->data == NULL) {
+            return NGX_ERROR;
+        }
+        ngx_memcpy(v->data, ctx->key.data, ctx->key.len);
+        v->len = ctx->key.len;
+    } else {
+        v->len = 0;
+        v->data = (u_char *) "";
+    }
+
+    v->valid = 1;
+    v->no_cacheable = 1;
+    v->not_found = 0;
+    return NGX_OK;
+}
+
 static ngx_int_t
 ngx_http_upstream_ntlm_add_variables(ngx_conf_t *cf) {
     ngx_http_variable_t *var, *v;
@@ -678,6 +882,7 @@ ngx_http_upstream_ntlm_add_variables(ngx_conf_t *cf) {
         if (var == NULL) {
             return NGX_ERROR;
         }
+        var->set_handler = v->set_handler;
         var->get_handler = v->get_handler;
         var->data = v->data;
     }
@@ -935,13 +1140,20 @@ ngx_http_upstream_init_ntlm_peer(ngx_http_request_t *r, ngx_http_upstream_srv_co
 
     c = r->connection;
 
-    /* cache upstream for the request lifecycle */
-    rctx = ngx_palloc(r->pool, sizeof(ngx_http_upstream_ntlm_req_ctx_t));
+    /* cache upstream for the request lifecycle, preserving any $ntlm_key set earlier */
+    rctx = ngx_http_upstream_ntlm_get_req_ctx(r, 1);
     if (rctx == NULL) {
         return NGX_ERROR;
     }
     rctx->us = us;
-    ngx_http_set_ctx(r, rctx, ngx_http_upstream_ntlm_module);
+
+    if (rctx->key_invalid) {
+        ctx = ngx_http_upstream_ntlm_client_get_ctx(c, us, 0);
+        if (ctx != NULL && (ctx->upstream_conn != NULL || ctx->pinned)) {
+            ngx_http_upstream_ntlm_detach_pinned(ctx);
+        }
+        return NGX_ERROR;
+    }
 
     if (ncf->original_init_peer(r, us) != NGX_OK) {
         return NGX_ERROR;
@@ -970,6 +1182,21 @@ ngx_http_upstream_init_ntlm_peer(ngx_http_request_t *r, ngx_http_upstream_srv_co
     }
 
     /*
+     * If the connection is pinned to a different $ntlm_key (including keyed vs
+     * unkeyed), tear down the old upstream socket before deciding whether to
+     * wrap peer.get/free. If the current request carries new NTLM/Negotiate
+     * credentials it will establish a fresh pin; otherwise it falls through
+     * unpinned so the backend rejects it instead of inheriting the old session.
+     */
+    if ((ctx->pinned || ctx->upstream_conn != NULL)
+        && !ngx_http_upstream_ntlm_key_matches(ctx, &rctx->key))
+    {
+        ngx_log_debug0(NGX_LOG_DEBUG_HTTP, r->connection->log, 0,
+                       "ntlm: $ntlm_key mismatch on pinned connection, releasing pin");
+        ngx_http_upstream_ntlm_detach_pinned(ctx);
+    }
+
+    /*
      * If no NTLM/Negotiate header is present and there is no live pinned socket,
      * do not wrap peer.get/free so anonymous traffic uses shared keepalive and
      * never re-pins after a prior pin was dropped.
@@ -986,6 +1213,7 @@ ngx_http_upstream_init_ntlm_peer(ngx_http_request_t *r, ngx_http_upstream_srv_co
     my_data->ctx = ctx;
     my_data->request = r;
     my_data->upstream = r->upstream;
+    my_data->key = rctx->key;
     my_data->scheme = scheme;
     my_data->token = token;
     my_data->has_ntlm = has_ntlm;
@@ -1038,6 +1266,7 @@ ngx_http_upstream_get_ntlm_peer(ngx_peer_connection_t *pc, void *data) {
          * or unsolicited/invalid continuations start a fresh upstream socket.
          */
         if (ngx_http_upstream_ntlm_conn_dead(c)
+            || !ngx_http_upstream_ntlm_key_matches(ctx, &my_data->key)
             || (my_data->scheme != NGX_NTLM_NO_AUTH
                 && (my_data->token != NGX_NTLM_RESPONSE_TOKEN
                     || !ctx->pending
@@ -1154,6 +1383,17 @@ ngx_http_upstream_free_ntlm_peer(ngx_peer_connection_t *pc, void *data, ngx_uint
     if (!ctx->pinned) {
         ctx->pinned_time = ngx_current_msec;
         ctx->pinned = 1;
+    }
+
+    if (!my_data->cached) {
+        if (my_data->key.len > 0) {
+            ngx_memcpy(ctx->key_buf, my_data->key.data, my_data->key.len);
+            ctx->key.data = ctx->key_buf;
+            ctx->key.len = my_data->key.len;
+        } else {
+            ctx->key.data = NULL;
+            ctx->key.len = 0;
+        }
     }
 
     if (!my_data->cached || ctx->upstream_socklen == 0) {

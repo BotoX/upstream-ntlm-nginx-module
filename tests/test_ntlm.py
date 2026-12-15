@@ -649,6 +649,28 @@ http {{
             proxy_set_header Connection "";
             proxy_set_header X-NTLM-Pin-Age "$p_owa|$p_ex";
         }}
+
+        location /keyed {{
+            set $ntlm_key $http_x_ntlm_key;
+            set $p_keyed $ntlm_pinned_owa_pool;
+            proxy_pass http://owa_pool;
+            proxy_http_version 1.1;
+            proxy_set_header Connection "";
+            proxy_set_header X-NTLM-Pin-Age "$p_keyed|$ntlm_key";
+        }}
+
+        location /keyed_logout {{
+            set $ntlm_key "";
+            return 200 "logged_out";
+        }}
+
+        location /keyed_no_auth {{
+            set $p_keyed $ntlm_pinned_owa_pool;
+            proxy_pass http://owa_pool;
+            proxy_http_version 1.1;
+            proxy_set_header Connection "";
+            proxy_set_header X-NTLM-Pin-Age "$p_keyed|$ntlm_key";
+        }}
     }}
 
     server {{
@@ -1140,7 +1162,134 @@ http {{
         else:
             print("[PASS] Test 22: 'ip_hash + ntlm' pinned cleanly (sticky directive not supported by binary)")
 
-        # --- Test 23: Zero worker crashes / alerts / emergs / config warnings ---
+        # --- Test 23: $ntlm_key identity-bound pinning, switching, logout detach, and fail-closed checks ---
+        sock = socket.create_connection(("127.0.0.1", p_http), timeout=5)
+        # 1. Pin as edu user (99tested@STUD.AD.UNI-GRAZ.AT)
+        st, body = raw_http1_exchange(
+            sock,
+            "/keyed",
+            {
+                "X-NTLM-Key": "99tested@STUD.AD.UNI-GRAZ.AT",
+                "Authorization": f"Negotiate {SPNEGO_INIT}",
+            },
+        )
+        k1 = parse_body(body)
+        assert st == 200 and k1["pin_age"] == "|99tested@STUD.AD.UNI-GRAZ.AT", f"Unexpected initial keyed req: {k1}"
+
+        # 2. Same user reuses pinned socket and sees numeric $ntlm_pinned_owa_pool
+        time.sleep(0.02)
+        st, body = raw_http1_exchange(
+            sock,
+            "/keyed",
+            {"X-NTLM-Key": "99tested@STUD.AD.UNI-GRAZ.AT"},
+        )
+        k2 = parse_body(body)
+        k2_age, k2_key = k2["pin_age"].split("|", 1)
+        assert st == 200 and k2_age.isdigit() and k2_key == "99tested@STUD.AD.UNI-GRAZ.AT", f"Same-key pin missed: {k2}"
+        assert (k2["backend"], k2["port"]) == (k1["backend"], k1["port"]), f"Same-key broke pin: {k1} vs {k2}"
+
+        # 3. Switch user on SAME client TCP socket (normal account bodruzic@PERS.AD.UNI-GRAZ.AT):
+        #    $ntlm_pinned_owa_pool MUST report empty ("") and old upstream socket MUST close,
+        #    re-pinning inline on a brand-new upstream socket without dropping the client socket.
+        st, body = raw_http1_exchange(
+            sock,
+            "/keyed",
+            {
+                "X-NTLM-Key": "bodruzic@PERS.AD.UNI-GRAZ.AT",
+                "Authorization": f"Negotiate {SPNEGO_INIT}",
+            },
+        )
+        k3 = parse_body(body)
+        k3_age, k3_key = k3["pin_age"].split("|", 1)
+        assert st == 200 and k3_age == "" and k3_key == "bodruzic@PERS.AD.UNI-GRAZ.AT", (
+            f"Switched user saw stale pin! {k3}"
+        )
+        assert (k3["backend"], k3["port"]) != (k1["backend"], k1["port"]), (
+            f"Switched user reused previous user's upstream socket! {k1} vs {k3}"
+        )
+        time.sleep(0.1)
+        assert k1["port"] in b2.closed_ports, "Old user's pinned upstream socket was NOT closed on $ntlm_key switch!"
+
+        # 4. Follow-up for new user reuses the new pinned socket
+        st, body = raw_http1_exchange(
+            sock,
+            "/keyed",
+            {"X-NTLM-Key": "bodruzic@PERS.AD.UNI-GRAZ.AT"},
+        )
+        k4 = parse_body(body)
+        k4_age, _ = k4["pin_age"].split("|", 1)
+        assert st == 200 and k4_age.isdigit() and k4["port"] == k3["port"], f"New user pin failed: {k3} vs {k4}"
+
+        # 5. Defense in depth: mismatching user WITHOUT Authorization header must NOT reuse pinned socket
+        st, body = raw_http1_exchange(
+            sock,
+            "/keyed",
+            {"X-NTLM-Key": "other@PERS.AD.UNI-GRAZ.AT"},
+        )
+        k5 = parse_body(body)
+        k5_age, _ = k5["pin_age"].split("|", 1)
+        assert st == 200 and k5_age == "" and k5["port"] != k3["port"], (
+            f"Mismatched user without auth reused pinned socket! {k3} vs {k5}"
+        )
+        time.sleep(0.1)
+        assert k3["port"] in b2.closed_ports, "Previous pinned socket was NOT closed on keyless mismatch!"
+
+        # 6. Re-pin as bodruzic, then hit untagged /keyed_no_auth (no $ntlm_key set): must NOT piggyback
+        st, body = raw_http1_exchange(
+            sock,
+            "/keyed",
+            {
+                "X-NTLM-Key": "bodruzic@PERS.AD.UNI-GRAZ.AT",
+                "Authorization": f"Negotiate {SPNEGO_INIT}",
+            },
+        )
+        k6 = parse_body(body)
+        assert st == 200
+        st, body = raw_http1_exchange(sock, "/keyed_no_auth")
+        k7 = parse_body(body)
+        k7_age, _ = k7["pin_age"].split("|", 1)
+        assert st == 200 and k7_age == "" and k7["port"] != k6["port"], (
+            f"Untagged request piggybacked on keyed pin! {k6} vs {k7}"
+        )
+        time.sleep(0.1)
+        assert k6["port"] in b2.closed_ports, "Keyed pin was NOT closed when untagged request arrived!"
+
+        # 7. Re-pin as bodruzic, then hit /keyed_logout (set $ntlm_key "" without proxy_pass):
+        #    must immediately close pinned upstream socket
+        st, body = raw_http1_exchange(
+            sock,
+            "/keyed",
+            {
+                "X-NTLM-Key": "bodruzic@PERS.AD.UNI-GRAZ.AT",
+                "Authorization": f"Negotiate {SPNEGO_INIT}",
+            },
+        )
+        k8 = parse_body(body)
+        assert st == 200
+        st, body = raw_http1_exchange(sock, "/keyed_logout")
+        assert st == 200 and body == b"logged_out"
+        time.sleep(0.1)
+        assert k8["port"] in b2.closed_ports, "Clearing $ntlm_key on logout did NOT close pinned upstream socket!"
+
+        # 8. Oversized $ntlm_key (>256 bytes) fails closed with 500 and never reuses an existing pin
+        st, body = raw_http1_exchange(
+            sock,
+            "/keyed",
+            {
+                "X-NTLM-Key": "bodruzic@PERS.AD.UNI-GRAZ.AT",
+                "Authorization": f"Negotiate {SPNEGO_INIT}",
+            },
+        )
+        k9 = parse_body(body)
+        assert st == 200
+        st, _ = raw_http1_exchange(sock, "/keyed", {"X-NTLM-Key": "A" * 300})
+        assert st == 500, f"Expected 500 on oversized $ntlm_key, got {st}"
+        time.sleep(0.1)
+        assert k9["port"] in b2.closed_ports, "Oversized $ntlm_key did NOT close prior pinned socket!"
+        sock.close()
+        print("[PASS] Test 23: $ntlm_key identity binding, user switch, untagged isolation, logout detach, and oversize fail-closed verified")
+
+        # --- Test 24: Zero worker crashes / alerts / emergs / config warnings ---
         time.sleep(0.2)
         err_text = open(err_log).read()
         bad_lines = [
@@ -1148,9 +1297,9 @@ http {{
             if any(k in l.lower() for k in ("signal", "[emerg]", "[alert]", "redefined"))
         ]
         assert not bad_lines, "Unexpected error/warning in error.log:\n" + "\n".join(bad_lines)
-        print("[PASS] Test 23: Zero [alert], [emerg], balancer warnings, or worker crashes in error.log")
+        print("[PASS] Test 24: Zero [alert], [emerg], balancer warnings, or worker crashes in error.log")
 
-        print("\nALL 23 NTLM MODULE TESTS PASSED!")
+        print("\nALL 24 NTLM MODULE TESTS PASSED!")
     finally:
         if nginx_proc:
             nginx_proc.terminate()
